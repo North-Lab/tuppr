@@ -105,6 +105,7 @@ func (r *Reconciler) handleGenerationChange(ctx context.Context, talosUpgrade *t
 		statusPreHookIndex:     0,
 		statusPostHookIndex:    0,
 		statusPreHookFailed:    false,
+		statusPreBatchHooks:    nil,
 		statusPrePulledNodes:   []tupprv1alpha1.PrePulledNode{},
 		statusPrePullFailure:   nil,
 		statusCompletionCycles: 0,
