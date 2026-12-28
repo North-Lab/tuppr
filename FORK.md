@@ -30,6 +30,10 @@ Our own:
   a run held up for less than 5 minutes, or one retrying a node whose upgrade Job
   was lost, could start on a result that was no longer true. A resumed run also
   waits its turn before its hooks go on (0.5.18's #879).
+- **`fix(talosupgrade): don't retry an upgrade Job behind the pre-batch hooks`**: the
+  Job could start its pod three times, each draining the node, with only the first
+  covered by the hooks. With pre-batch hooks it gets one attempt, and a failure
+  stops the run. Plans without them keep three.
 - **`test(e2e)`**: the 3-control-plane leg checks on real Talos nodes that a failing
   hook keeps its node uncordoned, and that a passing one runs once per node.
 - **Publishing**: the release workflow lowercases the owner in the chart's
@@ -117,8 +121,9 @@ For example, from 0.5.18 to 0.5.20:
 
 Drop it once an upstream release includes #681:
 
-1. Check that the release also clears the hook state on a reset, and never starts a
-   batch on an outdated hook result (our two fixes above).
+1. Check that the release also has our three fixes above: it clears the hook state on
+   a reset, never starts a batch on an outdated hook result, and doesn't retry an
+   upgrade Job without the hooks.
    If one is missing, send it upstream first and stay on the fork.
 2. Compare the released `spec.hooks.preBatch` with ours, since review may have
    changed its fields, and update the cluster's `TalosUpgrade` to match.

@@ -468,6 +468,11 @@ spec:
   unfinished nodes stay together as their own batch, and if their upgrade Jobs
   are gone, the checks and hooks run again for them first. Write the hooks to
   be safe to re-run.
+- With pre-batch hooks, each node's upgrade Job gets one attempt instead of
+  three, because a second one would drain the node again without the hooks. A
+  failed attempt ends the run as `Failed`, and the node may still be cordoned.
+  Check it before you [retry](/operations/#retry-a-failed-upgrade), which runs
+  the checks and hooks again first.
 - While a hook Job is running, the run stays in `PreHook` and its spec can't
   be edited. [Suspend](/operations/#suspend-and-resume) the run to edit it. A
   running hook Job is left to finish. On resume the run first waits for any

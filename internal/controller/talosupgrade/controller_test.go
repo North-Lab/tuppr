@@ -2917,7 +2917,7 @@ func TestTalosBuildTalosUpgradeImage_InvalidFormat(t *testing.T) {
 
 func TestGetActiveDeadlineSeconds(t *testing.T) {
 	timeout := 30 * time.Minute
-	result := getActiveDeadlineSeconds(timeout)
+	result := getActiveDeadlineSeconds(timeout, TalosJobBackoffLimit)
 	expected := int64(3*1800 + 600)
 	if result != expected {
 		t.Fatalf("getActiveDeadlineSeconds(%v) = %d, want %d", timeout, result, expected)

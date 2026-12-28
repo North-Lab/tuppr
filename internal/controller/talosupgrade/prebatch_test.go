@@ -1349,6 +1349,40 @@ func TestPreBatchHooks_RunResetsClearState(t *testing.T) {
 	}
 }
 
+func TestPreBatchHooks_UpgradeJobIsNotRetried(t *testing.T) {
+	timeout := 30 * time.Minute
+	tests := []struct {
+		name         string
+		hooks        *tupprv1alpha1.HooksSpec
+		wantBackoff  int32
+		wantDeadline int64
+	}{
+		{"pre-batch hooks", &tupprv1alpha1.HooksSpec{PreBatch: []tupprv1alpha1.HookSpec{preBatchHook(testHookDRBD)}}, 0, 1800 + 600},
+		{"pre-hooks only", &tupprv1alpha1.HooksSpec{Pre: []tupprv1alpha1.HookSpec{preBatchHook(testHookDRBD)}}, 2, 3*1800 + 600},
+		{"no hooks", nil, 2, 3*1800 + 600},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			scheme := newTestScheme()
+			tu := newTalosUpgrade("tu")
+			tu.Spec.Hooks = tt.hooks
+			tu.Spec.Policy.Timeout = &metav1.Duration{Duration: timeout}
+			cl := fake.NewClientBuilder().WithScheme(scheme).
+				WithObjects(newNode(fakeNodeA, testNodeIP1), newNode(fakeNodeB, testNodeIP2)).Build()
+			r := newTalosReconciler(cl, scheme, &mockTalosClient{}, &mockHealthChecker{})
+
+			job := r.buildJob(context.Background(), tu, fakeNodeA, testNodeIP1, testNodeIP1, testFactoryInstaller)
+
+			if got := *job.Spec.BackoffLimit; got != tt.wantBackoff {
+				t.Errorf("backoffLimit = %d, want %d", got, tt.wantBackoff)
+			}
+			if got := *job.Spec.ActiveDeadlineSeconds; got != tt.wantDeadline {
+				t.Errorf("activeDeadlineSeconds = %d, want %d", got, tt.wantDeadline)
+			}
+		})
+	}
+}
+
 func TestBuildHookJob_PreBatchNodesEnv(t *testing.T) {
 	scheme := newTestScheme()
 	r := newTalosReconciler(fake.NewClientBuilder().WithScheme(scheme).Build(), scheme, &mockTalosClient{}, &mockHealthChecker{})
