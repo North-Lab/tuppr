@@ -1,5 +1,16 @@
 # Changelog
 
+## [0.5.19](https://github.com/home-operations/tuppr/compare/0.5.18...0.5.19) (2026-12-28)
+
+
+### Miscellaneous Chores
+
+* **github-action:** update action home-operations/talosctl-cluster-action (v0.2.2 → v0.2.3) ([#880](https://github.com/home-operations/tuppr/issues/880)) ([2086852](https://github.com/home-operations/tuppr/commit/20868522f75e46710314b9bfc2fd9749a219f1e4))
+* **github-action:** update action home-operations/talosctl-cluster-action (v0.2.3 → v0.2.4) ([#883](https://github.com/home-operations/tuppr/issues/883)) ([b666ab6](https://github.com/home-operations/tuppr/commit/b666ab6f7a6249f70edba23c5567111a4d17185d))
+* **go:** update module github.com/onsi/ginkgo/v2 (v2.40.4 → v2.40.5) ([#881](https://github.com/home-operations/tuppr/issues/881)) ([998b4cd](https://github.com/home-operations/tuppr/commit/998b4cd8f2c1a23fef257f49ff3a422499365da0))
+* **go:** update module github.com/onsi/ginkgo/v2 (v2.40.5 → v2.41.0) ([#884](https://github.com/home-operations/tuppr/issues/884)) ([4fe2e3e](https://github.com/home-operations/tuppr/commit/4fe2e3e51e498911fe17dadd05d1edb329f18df8))
+* **mise:** update tool pnpm (12.30.1 → 12.31.0) ([#885](https://github.com/home-operations/tuppr/issues/885)) ([78acb34](https://github.com/home-operations/tuppr/commit/78acb34448a1a229039a3c99c6330f96103b2fc8))
+
 ## [0.5.18](https://github.com/home-operations/tuppr/compare/0.5.17...0.5.18) (2026-12-27)
 
 
