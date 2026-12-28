@@ -14,7 +14,7 @@ tuppr ships as an OCI Helm chart (CRDs included). Install it, then create the
 upgrade-plan custom resources it reconciles:
 
 ```sh
-helm install tuppr oci://ghcr.io/home-operations/charts/tuppr \
+helm install tuppr oci://ghcr.io/north-lab/charts/tuppr \
   --namespace tuppr --create-namespace
 ```
 
@@ -53,7 +53,7 @@ Kubernetes: `>=1.25.0-0`
 | fullnameOverride | string | `""` | Override the full release name. |
 | image.digest | string | `""` | Pin the image by digest (sha256:…); when set, overrides the tag. |
 | image.pullPolicy | string | `"IfNotPresent"` | Image pull policy. |
-| image.repository | string | `"ghcr.io/home-operations/tuppr"` | Image repository. |
+| image.repository | string | `"ghcr.io/north-lab/tuppr"` | Image repository. |
 | image.tag | string | `""` | Overrides the image tag; defaults to the chart appVersion. |
 | imagePullSecrets | list | `[]` | Image pull secrets for private registries. |
 | livenessProbe | object | `{"httpGet":{"path":"/healthz","port":"metrics"},"initialDelaySeconds":15,"periodSeconds":20}` | Liveness probe. |

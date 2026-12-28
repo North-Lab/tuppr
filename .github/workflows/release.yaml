@@ -60,7 +60,7 @@ jobs:
       meta-images: ghcr.io/${{ github.repository }}
       meta-tags: |
         type=semver,pattern={{version}}
-        type=raw,value=rolling,enable=${{ github.event_name == 'release' }}
+        type=raw,value=rolling,enable=${{ github.event_name == 'release' && !github.event.release.prerelease }}
         type=ref,event=branch
       output: image
       platforms: linux/amd64,linux/arm64
@@ -119,8 +119,9 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
+      # Registry paths must be lowercase and the owner may not be, hence `,,`.
       - name: Publish Helm chart to GHCR
-        run: helm push "tuppr-${VERSION}.tgz" "oci://ghcr.io/${{ github.repository_owner }}/charts"
+        run: helm push "tuppr-${VERSION}.tgz" "oci://ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/charts"
 
       - name: Sign the published chart with Cosign
-        run: cosign sign --yes "ghcr.io/${{ github.repository_owner }}/charts/tuppr:${VERSION}"
+        run: cosign sign --yes "ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/charts/tuppr:${VERSION}"
