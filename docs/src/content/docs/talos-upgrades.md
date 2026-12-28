@@ -452,22 +452,30 @@ spec:
   including time the run spends waiting for a maintenance window or an
   unreachable node, and the run fails at the deadline rather than when that
   wait ends. Nothing in the batch has been cordoned when a pre-batch
-  hook fails.
+  hook fails, unless the batch was interrupted after its drain began and the
+  hooks were running again for it.
 - A running hook Job keeps the run in `PreHook` until it finishes, even if
   the maintenance window closes or a node becomes unreachable meanwhile, so
   no other plan starts while it may still be changing the cluster.
-- The batch starts only if it is still exactly the nodes the hooks ran for,
-  within 5 minutes of the last hook succeeding. Otherwise, for example after
-  waiting for a maintenance window or an unreachable node, the checks and
-  hooks run again. Once the batch has disrupted any of its nodes (an upgrade
-  Job, a cordon when tuppr drains, or a node finished, failed or rebooting),
-  the hooks don't run again for it: its unfinished nodes resume as their own
-  batch. Write the hooks to be safe to re-run.
+- A hook's success counts only while the run stays in `PreHook`. If anything
+  holds the run up before the batch starts (failing health checks, an
+  unreachable node, another control-plane upgrade, a closed maintenance
+  window, an installer pre-pull, a suspend, or an upgrade Job that can't be
+  created), the checks and all the hooks run again, however short the wait.
+  They also run again if the last hook succeeded more than 5 minutes ago, or
+  if the batch is no longer the nodes the hooks ran for.
+- This holds for a batch that was interrupted after it started, too. Its
+  unfinished nodes stay together as their own batch, and if their upgrade Jobs
+  are gone, the checks and hooks run again for them first. Write the hooks to
+  be safe to re-run.
 - While a hook Job is running, the run stays in `PreHook` and its spec can't
   be edited. [Suspend](/operations/#suspend-and-resume) the run to edit it. A
-  running hook Job is left to finish and is picked up again on resume, unless
-  the spec was changed meanwhile: a spec change restarts the run, and that
-  Job's outcome is ignored.
+  running hook Job is left to finish. On resume the run first waits for any
+  other upgrade that started meanwhile. If the Job is still running then, it is
+  picked up again; if it has already succeeded, the hooks run again; if it has
+  failed, the failure counts from when it happened. Hooks that had succeeded
+  before the suspend always run again. If the spec was changed meanwhile, the
+  run restarts and that Job's outcome is ignored.
 
 Phase progression with hooks:
 

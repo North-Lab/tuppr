@@ -154,9 +154,21 @@ func (r *Reconciler) processUpgrade(ctx context.Context, talosUpgrade *tupprv1al
 // finalizes a run whose pre-batch hook has failed. handled=false means the
 // caller carries on with the batch path.
 func (r *Reconciler) processHookPhases(ctx context.Context, talosUpgrade *tupprv1alpha1.TalosUpgrade) (ctrl.Result, bool, error) {
+	if hasPreBatchHooks(talosUpgrade) {
+		if stale, err := r.preBatchStatusStale(ctx, talosUpgrade); err != nil {
+			return ctrl.Result{}, true, err
+		} else if stale {
+			log.FromContext(ctx).V(1).Info("Cached pre-batch hook progress is stale, retrying")
+			return ctrl.Result{RequeueAfter: time.Second}, true, nil
+		}
+	}
+
 	// Checked outside the PreHook phase too: a suspend can land between
 	// recording the failure and finalizing.
 	if state := talosUpgrade.Status.PreBatchHooks; state != nil && state.Failed && talosUpgrade.Status.Phase != tupprv1alpha1.JobPhasePostHook {
+		if result, done := r.claimTurn(ctx, talosUpgrade); done {
+			return result, true, nil
+		}
 		result, err := r.transitionToFinalize(ctx, talosUpgrade)
 		return result, true, err
 	}
@@ -168,6 +180,9 @@ func (r *Reconciler) processHookPhases(ctx context.Context, talosUpgrade *tupprv
 	// Ahead of the batch gates, which would otherwise hold the run (and its
 	// post-hooks) past the hook's timeout.
 	if deadline, ok := preBatchDeadline(talosUpgrade); ok && talosUpgrade.Status.Phase != tupprv1alpha1.JobPhasePostHook && !r.Now.Now().Before(deadline) {
+		if result, done := r.claimTurn(ctx, talosUpgrade); done {
+			return result, true, nil
+		}
 		result, err := r.failPreBatchHooks(ctx, talosUpgrade, talosUpgrade.Status.PreBatchHooks.DeepCopy())
 		return result, true, err
 	}
@@ -465,9 +480,7 @@ func (r *Reconciler) processNextBatch(ctx context.Context, talosUpgrade *tupprv1
 	}
 
 	now := r.Now.Now()
-	preBatch, rerunReason := preBatchStageFor(talosUpgrade, nextNodes, now, func() bool {
-		return r.preBatchNodesTouched(ctx, talosUpgrade)
-	})
+	preBatch, rerunReason := preBatchStageFor(talosUpgrade, nextNodes, now)
 
 	checks, skipHealthCheck := interBatchHealthChecks(talosUpgrade)
 	if preBatch.skipsHealthChecks() {

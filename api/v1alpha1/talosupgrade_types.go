@@ -461,18 +461,16 @@ type PreBatchHookStatus struct {
 	// +optional
 	RetryAt *metav1.Time `json:"retryAt,omitempty"`
 
-	// CompletedAt is when the last pre-batch hook succeeded. A result that has
-	// gone stale before the batch starts, for example while the run waits for
-	// a maintenance window, is discarded and the hooks run again.
+	// CompletedAt is when the last pre-batch hook succeeded. The result is
+	// discarded, and the hooks run again, if the run is held up before the
+	// batch starts (a failing check, a suspend, a closed maintenance window) or
+	// it is more than 5 minutes old.
 	// +optional
 	CompletedAt *metav1.Time `json:"completedAt,omitempty"`
 
 	// BatchStarted records that the batch's drain or upgrade Jobs are being
-	// started. It is written before either. Once the batch has disrupted any
-	// of its nodes (an upgrade Job, a cordon when tuppr drains, or a node
-	// finished, failed or rebooting), the hooks are not run again for it,
-	// however old their result; its unfinished nodes resume as their own
-	// batch. If none was disrupted, a stale result still re-runs the hooks.
+	// started. It is written before either. Nodes left over from a started
+	// batch resume as their own batch, once the hooks have run again for them.
 	// +optional
 	BatchStarted bool `json:"batchStarted,omitempty"`
 

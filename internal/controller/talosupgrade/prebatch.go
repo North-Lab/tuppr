@@ -9,6 +9,7 @@ import (
 
 	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/api/equality"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
@@ -18,7 +19,6 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/log"
 
 	tupprv1alpha1 "github.com/home-operations/tuppr/api/v1alpha1"
-	"github.com/home-operations/tuppr/internal/constants"
 	"github.com/home-operations/tuppr/internal/controller/jobs"
 )
 
@@ -27,8 +27,9 @@ const (
 	defaultPreBatchRetryInterval = 30 * time.Second
 
 	// preBatchHookValidity is how long succeeded pre-batch hooks still clear
-	// their batch to start. The batch normally starts on the next reconcile;
-	// a run held up for longer re-runs the hooks against the current state.
+	// their batch to start, provided the run stays in PreHook meanwhile. The
+	// batch normally starts on the next reconcile; a run held up for longer
+	// re-runs the hooks against the current state.
 	preBatchHookValidity = 5 * time.Minute
 )
 
@@ -49,8 +50,8 @@ const (
 	// preBatchExpired: the hook at Index has kept failing past the retry
 	// timeout; the run fails without another attempt.
 	preBatchExpired
-	// preBatchCleared: every hook succeeded recently, or the batch has
-	// already started.
+	// preBatchCleared: every hook succeeded recently, and the run has not
+	// left PreHook since.
 	preBatchCleared
 )
 
@@ -110,31 +111,26 @@ func preBatchRetry(tu *tupprv1alpha1.TalosUpgrade) (timeout, interval time.Durat
 
 // preBatchStageFor reports the pre-batch stage of the batch made of nodes,
 // and when it is preBatchStart over an earlier result, why (for the log).
-// touched reports whether any of the recorded batch's nodes has been cordoned
-// or given an upgrade Job; it is only called for a batch recorded as started.
-func preBatchStageFor(tu *tupprv1alpha1.TalosUpgrade, nodes []string, now time.Time, touched func() bool) (preBatchStage, string) {
+//
+// A hook's success counts only while the run stays in PreHook. Everything that
+// parks the run writes another phase, and while it is parked the state the
+// hook left behind can change (a database primary moves back, say). The health
+// checks write HealthChecking too, so call this before they run.
+func preBatchStageFor(tu *tupprv1alpha1.TalosUpgrade, nodes []string, now time.Time) (preBatchStage, string) {
 	if !hasPreBatchHooks(tu) {
 		return preBatchNone, ""
 	}
 	state := tu.Status.PreBatchHooks
-	fresh := state != nil && state.CompletedAt != nil && now.Sub(state.CompletedAt.Time) < preBatchHookValidity
 	timeout, _ := preBatchRetry(tu)
 	switch {
 	case state == nil:
 		return preBatchStart, ""
-	// BatchStarted is written before the batch's drain or upgrade Jobs, so it
-	// may cover a start that never happened (say, every Job create failed).
-	// The nodes left over from a batch that did start are resumed; a batch
-	// nothing happened to is cleared only by a fresh result.
-	case state.BatchStarted && isSubset(nodes, state.Nodes):
-		if fresh || touched() {
-			return preBatchCleared, ""
-		}
-		return preBatchStart, "batch never started and its hook result went stale"
-	case !slices.Equal(state.Nodes, nodes):
+	case !preBatchCovers(state, nodes):
 		return preBatchStart, "batch changed from " + strings.Join(state.Nodes, ", ")
+	case state.Index > 0 && tu.Status.Phase != tupprv1alpha1.JobPhasePreHook:
+		return preBatchStart, "run was held up after a hook succeeded"
 	case state.Index >= len(tu.Spec.Hooks.PreBatch):
-		if fresh {
+		if state.CompletedAt != nil && now.Sub(state.CompletedAt.Time) < preBatchHookValidity {
 			return preBatchCleared, ""
 		}
 		return preBatchStart, "hook result went stale"
@@ -151,6 +147,12 @@ func preBatchStageFor(tu *tupprv1alpha1.TalosUpgrade, nodes []string, now time.T
 	return preBatchReady, ""
 }
 
+// preBatchCovers reports whether state was recorded for the batch made of
+// nodes, or for a started batch these nodes are left over from.
+func preBatchCovers(state *tupprv1alpha1.PreBatchHookStatus, nodes []string) bool {
+	return slices.Equal(state.Nodes, nodes) || (state.BatchStarted && isSubset(nodes, state.Nodes))
+}
+
 func isSubset(sub, of []string) bool {
 	for _, n := range sub {
 		if !slices.Contains(of, n) {
@@ -163,7 +165,7 @@ func isSubset(sub, of []string) bool {
 // resumeStartedBatch keeps a started batch together. While some nodes of a
 // batch recorded as started are still pending, they are the next batch, so a
 // half-started batch (one of its upgrade Jobs failed to be created, say) isn't
-// regrouped with nodes it never included and gated again as a new batch.
+// regrouped with nodes it never included.
 func resumeStartedBatch(tu *tupprv1alpha1.TalosUpgrade, pending, next []string) []string {
 	state := tu.Status.PreBatchHooks
 	if !hasPreBatchHooks(tu) || state == nil || !state.BatchStarted {
@@ -181,36 +183,17 @@ func resumeStartedBatch(tu *tupprv1alpha1.TalosUpgrade, pending, next []string) 
 	return left
 }
 
-// preBatchNodesTouched reports whether the recorded batch has disrupted any
-// of its nodes: one has finished, failed or is rebooting, carries the
-// upgrading label, or (when tuppr drains) has been cordoned. A cordon is
-// ignored when tuppr doesn't drain, since it can't tell one from a user's.
-// A node that can't be read counts as touched, which keeps the batch going
-// rather than re-running its hooks.
-func (r *Reconciler) preBatchNodesTouched(ctx context.Context, tu *tupprv1alpha1.TalosUpgrade) bool {
-	status := tu.Status
-	for _, name := range status.PreBatchHooks.Nodes {
-		if slices.Contains(status.CompletedNodes, name) ||
-			slices.ContainsFunc(status.FailedNodes, func(n tupprv1alpha1.NodeUpgradeStatus) bool { return n.NodeName == name }) ||
-			slices.ContainsFunc(status.RebootingNodes, func(n tupprv1alpha1.NodeRebootStatus) bool { return n.NodeName == name }) {
-			return true
-		}
+// preBatchStatusStale reports whether the cached phase or pre-batch state is
+// behind the API server. The deletion of a hook Job can wake the controller
+// before the cache has the status written with it, and acting on the old one
+// would run the hook again or lose its first failure time.
+func (r *Reconciler) preBatchStatusStale(ctx context.Context, tu *tupprv1alpha1.TalosUpgrade) (bool, error) {
+	live := &tupprv1alpha1.TalosUpgrade{}
+	if err := r.liveReader().Get(ctx, client.ObjectKeyFromObject(tu), live); err != nil {
+		return false, fmt.Errorf("read %s before acting on its pre-batch hooks: %w", tu.Name, err)
 	}
-	ownsDrain := r.tupprOwnsDrain(ctx, tu)
-	for _, name := range status.PreBatchHooks.Nodes {
-		node := &corev1.Node{}
-		if err := r.Get(ctx, types.NamespacedName{Name: name}, node); err != nil {
-			if !apierrors.IsNotFound(err) {
-				log.FromContext(ctx).Error(err, "Failed to read batch node; treating the batch as started", "node", name)
-				return true
-			}
-			continue
-		}
-		if node.Labels[constants.NodeUpgradingLabel] != "" || (ownsDrain && node.Spec.Unschedulable) {
-			return true
-		}
-	}
-	return false
+	return live.Status.Phase != tu.Status.Phase ||
+		!equality.Semantic.DeepEqual(live.Status.PreBatchHooks, tu.Status.PreBatchHooks), nil
 }
 
 // gatePreBatch returns proceed=true when the batch may start: the run has
@@ -252,7 +235,13 @@ func (r *Reconciler) processPreBatchHooks(ctx context.Context, tu *tupprv1alpha1
 		return r.failPreBatchHooks(ctx, tu, tu.Status.PreBatchHooks.DeepCopy())
 	case preBatchStart:
 		r.deletePreBatchHookJobs(ctx, tu)
-		tu.Status.PreBatchHooks = &tupprv1alpha1.PreBatchHookStatus{Nodes: slices.Clone(nodes)}
+		next := &tupprv1alpha1.PreBatchHookStatus{Nodes: slices.Clone(nodes)}
+		// The same batch starting over stays together, and doesn't get a new
+		// retry timeout for a hook that was failing.
+		if state := tu.Status.PreBatchHooks; state != nil && preBatchCovers(state, nodes) {
+			next.BatchStarted, next.FailingSince = state.BatchStarted, state.FailingSince
+		}
+		tu.Status.PreBatchHooks = next
 	}
 	return r.startPreBatchHookJob(ctx, tu)
 }
@@ -301,7 +290,8 @@ func (r *Reconciler) createPreBatchHookJob(ctx context.Context, tu *tupprv1alpha
 // PreHook (an active phase, which holds other plans back) until it finishes,
 // even if the maintenance window closes or a node goes unreachable meanwhile.
 // observed=false means there is no such Job, and the caller carries on. Not
-// run during PostHook: by then the run is finishing.
+// run during PostHook: by then the run is finishing. A run back from a suspend
+// claims its turn first, since another plan may have started meanwhile.
 func (r *Reconciler) observeRunningPreBatchHook(ctx context.Context, tu *tupprv1alpha1.TalosUpgrade) (ctrl.Result, bool, error) {
 	state := tu.Status.PreBatchHooks
 	if state == nil || state.Job == "" || state.Failed || !hasPreBatchHooks(tu) ||
@@ -316,7 +306,12 @@ func (r *Reconciler) observeRunningPreBatchHook(ctx context.Context, tu *tupprv1
 		log.FromContext(ctx).Error(err, "Failed to get hook job", "hookPhase", hookPhasePreBatch, "job", state.Job)
 		return ctrl.Result{RequeueAfter: time.Minute}, true, nil
 	}
-	result, err := r.observePreBatchHookJob(ctx, tu, job, r.Now.Now())
+	// Read before the claim, which moves the phase.
+	resumed := tu.Status.Phase != tupprv1alpha1.JobPhasePreHook
+	if result, done := r.claimTurn(ctx, tu); done {
+		return result, true, nil
+	}
+	result, err := r.observePreBatchHookJob(ctx, tu, job, resumed, r.Now.Now())
 	return result, true, err
 }
 
@@ -334,19 +329,27 @@ func (r *Reconciler) getPreBatchHookJob(ctx context.Context, name string) (*batc
 	return job, err
 }
 
-func (r *Reconciler) observePreBatchHookJob(ctx context.Context, tu *tupprv1alpha1.TalosUpgrade, job *batchv1.Job, now time.Time) (ctrl.Result, error) {
+// observePreBatchHookJob records the outcome of the hook Job at state.Index.
+// resumed means the run left PreHook since the Job started, which voids every
+// success so far, this Job's included if it has already finished.
+func (r *Reconciler) observePreBatchHookJob(ctx context.Context, tu *tupprv1alpha1.TalosUpgrade, job *batchv1.Job, resumed bool, now time.Time) (ctrl.Result, error) {
 	logger := log.FromContext(ctx)
 	state := tu.Status.PreBatchHooks
 	hook := tu.Spec.Hooks.PreBatch[state.Index]
 
 	if !jobs.IsTerminal(job) {
-		// Back from a suspend or a wait elsewhere while the Job kept running.
-		if tu.Status.Phase != tupprv1alpha1.JobPhasePreHook {
-			if err := r.writePreBatchHooks(ctx, tu, state, runningPreBatchMessage(tu, state)); err != nil {
-				return ctrl.Result{}, err
-			}
+		var err error
+		switch {
+		case !resumed:
+		case state.Index == 0:
+			err = r.writePreBatchHooks(ctx, tu, state, runningPreBatchMessage(tu, state))
+		default:
+			// The hooks before this one have to run again. Staying out of
+			// PreHook keeps resumed set until this Job finishes.
+			err = r.setPhase(ctx, tu, tupprv1alpha1.JobPhaseHealthChecking,
+				fmt.Sprintf("Waiting for pre-batch hook %q to finish before running the hooks again for node(s) %s", hook.Name, strings.Join(state.Nodes, ", ")))
 		}
-		return ctrl.Result{RequeueAfter: 10 * time.Second}, nil
+		return ctrl.Result{RequeueAfter: 10 * time.Second}, err
 	}
 
 	// Delete before recording the outcome: if the status write then fails,
@@ -362,6 +365,14 @@ func (r *Reconciler) observePreBatchHookJob(ctx context.Context, tu *tupprv1alph
 	if jobs.IsSucceeded(job) {
 		logger.Info("Hook job succeeded", "hookPhase", hookPhasePreBatch, "hook", hook.Name, "index", state.Index, "nodes", state.Nodes, "job", job.Name)
 		r.MetricsReporter.RecordHookExecution(tu.Name, hookPhasePreBatch, hook.Name, "success")
+		if resumed {
+			logger.Info("Hook job finished while the run was held up, running the pre-batch hooks again", "nodes", state.Nodes, "job", job.Name)
+			if err := r.updateStatus(ctx, tu, map[string]any{statusPreBatchHooks: nil}); err != nil {
+				return ctrl.Result{}, fmt.Errorf("discard pre-batch hook result: %w", err)
+			}
+			tu.Status.PreBatchHooks = nil
+			return ctrl.Result{RequeueAfter: time.Second}, nil
+		}
 		next.Index++
 		next.FailingSince, next.RetryAt = nil, nil
 		message := fmt.Sprintf("Pre-batch hook %q succeeded for node(s) %s", hook.Name, nodes)
@@ -390,6 +401,9 @@ func (r *Reconciler) observePreBatchHookJob(ctx context.Context, tu *tupprv1alph
 		return r.failPreBatchHooks(ctx, tu, next)
 	}
 
+	if resumed {
+		next.Index = 0
+	}
 	logger.Info("Pre-batch hook failed, retrying", "hook", hook.Name, "nodes", state.Nodes, "retryIn", interval, "job", job.Name)
 	next.RetryAt = &metav1.Time{Time: now.Add(interval)}
 	message := fmt.Sprintf("Pre-batch hook %q failed for node(s) %s; retrying in %s (failing for %s, gives up after %s)",

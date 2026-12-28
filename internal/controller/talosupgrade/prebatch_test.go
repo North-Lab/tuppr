@@ -3,13 +3,15 @@ package talosupgrade
 import (
 	"context"
 	"errors"
-	"slices"
+	"fmt"
+	"maps"
 	"strings"
 	"testing"
 	"time"
 
 	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/api/equality"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/utils/ptr"
@@ -21,7 +23,10 @@ import (
 	"github.com/home-operations/tuppr/internal/constants"
 )
 
-const testHookDRBD = "drbd-uptodate"
+const (
+	testHookDRBD    = "drbd-uptodate"
+	testHookPrimary = "db-primary"
+)
 
 func withPreBatchHooks(retry *tupprv1alpha1.HookRetrySpec, hooks ...tupprv1alpha1.HookSpec) func(*tupprv1alpha1.TalosUpgrade) {
 	return func(tu *tupprv1alpha1.TalosUpgrade) {
@@ -91,14 +96,20 @@ func (f *preBatchFixture) status(t *testing.T) tupprv1alpha1.TalosUpgradeStatus 
 	return getTalosUpgrade(t, f.cl, "tu").Status
 }
 
-// closeWindow gives the run a maintenance window that is closed now, keeping
-// its progress: it exercises the window, not a spec change.
+// closeWindow gives the run a maintenance window that is closed now.
 func (f *preBatchFixture) closeWindow(t *testing.T) {
 	t.Helper()
-	tu := getTalosUpgrade(t, f.cl, "tu")
-	tu.Spec.Maintenance = &tupprv1alpha1.MaintenanceSpec{Windows: []tupprv1alpha1.WindowSpec{{
+	f.setMaintenance(t, &tupprv1alpha1.MaintenanceSpec{Windows: []tupprv1alpha1.WindowSpec{{
 		Start: testCronEvery2, Duration: metav1.Duration{Duration: time.Hour}, Timezone: testTimezoneUTC,
-	}}}
+	}}})
+}
+
+// setMaintenance changes the run's maintenance windows, keeping its progress:
+// it exercises the window, not a spec change.
+func (f *preBatchFixture) setMaintenance(t *testing.T, spec *tupprv1alpha1.MaintenanceSpec) {
+	t.Helper()
+	tu := getTalosUpgrade(t, f.cl, "tu")
+	tu.Spec.Maintenance = spec
 	if err := f.cl.Update(context.Background(), tu); err != nil {
 		t.Fatalf("update spec: %v", err)
 	}
@@ -106,6 +117,41 @@ func (f *preBatchFixture) closeWindow(t *testing.T) {
 	tu.Status.ObservedGeneration = tu.Generation
 	if err := f.cl.Status().Update(context.Background(), tu); err != nil {
 		t.Fatalf("update status: %v", err)
+	}
+}
+
+func (f *preBatchFixture) setSuspend(t *testing.T, on bool) {
+	t.Helper()
+	tu := getTalosUpgrade(t, f.cl, "tu")
+	if on {
+		tu.Annotations = map[string]string{constants.SuspendAnnotation: "true"}
+	} else {
+		delete(tu.Annotations, constants.SuspendAnnotation)
+	}
+	if err := f.cl.Update(context.Background(), tu); err != nil {
+		t.Fatalf("update suspend annotation: %v", err)
+	}
+}
+
+// forgetPrePulls makes the next pass pull the installer images again.
+func (f *preBatchFixture) forgetPrePulls(t *testing.T) {
+	t.Helper()
+	tu := getTalosUpgrade(t, f.cl, "tu")
+	tu.Status.PrePulledNodes = nil
+	if err := f.cl.Status().Update(context.Background(), tu); err != nil {
+		t.Fatalf("update status: %v", err)
+	}
+}
+
+func (f *preBatchFixture) updateNode(t *testing.T, name string, change func(*corev1.Node)) {
+	t.Helper()
+	node := &corev1.Node{}
+	if err := f.cl.Get(context.Background(), client.ObjectKey{Name: name}, node); err != nil {
+		t.Fatalf("get node: %v", err)
+	}
+	change(node)
+	if err := f.cl.Update(context.Background(), node); err != nil {
+		t.Fatalf("update node: %v", err)
 	}
 }
 
@@ -131,7 +177,7 @@ func newPreBatchFixture(t *testing.T, opts ...func(*tupprv1alpha1.TalosUpgrade))
 
 func TestPreBatchHooks_GateEveryBatch(t *testing.T) {
 	f := newPreBatchFixture(t,
-		withPreBatchHooks(nil, preBatchHook(testHookDRBD), preBatchHook("db-primary")),
+		withPreBatchHooks(nil, preBatchHook(testHookDRBD), preBatchHook(testHookPrimary)),
 		withHealthChecks(nodeCheck()))
 
 	// Batch 1: the health checks run, then the first hook starts.
@@ -442,9 +488,9 @@ func TestPreBatchHooks_RerunWhenResultDoesNotCoverBatch(t *testing.T) {
 	}
 }
 
-// A batch recorded as started is gated again only if nothing actually
-// happened to its nodes: BatchStarted is written before the drain and the
-// upgrade Jobs, so it may cover a start that never took place.
+// BatchStarted is written before the drain and the upgrade Jobs, so a run
+// interrupted there may start the batch on the hook result it still has. A
+// stale result never starts it, whatever the batch already did to its nodes.
 func TestPreBatchHooks_StartedBatch(t *testing.T) {
 	now := time.Date(2026, 10, 31, 12, 0, 0, 0, time.UTC)
 	stale := metav1.Time{Time: now.Add(-time.Hour)}
@@ -453,22 +499,28 @@ func TestPreBatchHooks_StartedBatch(t *testing.T) {
 	label := func(n *corev1.Node) { n.Labels = map[string]string{constants.NodeUpgradingLabel: upgradingLabelValue} }
 	tests := []struct {
 		name        string
+		phase       tupprv1alpha1.JobPhase
 		batchNodes  []string
 		completedAt metav1.Time
 		tupprDrains bool
 		completed   []string
 		touch       map[string]func(*corev1.Node)
-		wantGated   bool
+		wantNodes   []string // nodes the hooks run again for; nil if the batch starts
 	}{
-		{name: "drained batch resumes", batchNodes: []string{fakeNodeA}, completedAt: stale, tupprDrains: true, touch: map[string]func(*corev1.Node){fakeNodeA: cordon}},
-		{name: "batch with an upgrade Job resumes", batchNodes: []string{fakeNodeA}, completedAt: stale, touch: map[string]func(*corev1.Node){fakeNodeA: label}},
-		{name: "batch touched through its other node resumes", batchNodes: []string{fakeNodeA, fakeNodeB}, completedAt: stale, touch: map[string]func(*corev1.Node){fakeNodeB: label}},
-		{name: "batch with a finished node resumes", batchNodes: []string{fakeNodeA, fakeNodeB}, completedAt: stale, completed: []string{fakeNodeA}},
-		{name: "untouched batch with a fresh result resumes", batchNodes: []string{fakeNodeA}, completedAt: fresh},
-		{name: "untouched batch with a stale result runs its hooks again", batchNodes: []string{fakeNodeA}, completedAt: stale, wantGated: true},
+		{name: "fresh result still in PreHook starts", phase: tupprv1alpha1.JobPhasePreHook, batchNodes: []string{fakeNodeA}, completedAt: fresh},
+		{name: "fresh result after leaving PreHook", phase: tupprv1alpha1.JobPhaseDraining, batchNodes: []string{fakeNodeA}, completedAt: fresh, wantNodes: []string{fakeNodeA}},
+		{name: "stale result", phase: tupprv1alpha1.JobPhasePreHook, batchNodes: []string{fakeNodeA}, completedAt: stale, wantNodes: []string{fakeNodeA}},
 		{
-			name: "a user's cordon doesn't count when tuppr doesn't drain", batchNodes: []string{fakeNodeA}, completedAt: stale,
-			touch: map[string]func(*corev1.Node){fakeNodeA: cordon}, wantGated: true,
+			name: "stale result on a drained node", phase: tupprv1alpha1.JobPhasePreHook, batchNodes: []string{fakeNodeA}, completedAt: stale, tupprDrains: true,
+			touch: map[string]func(*corev1.Node){fakeNodeA: cordon}, wantNodes: []string{fakeNodeA},
+		},
+		{
+			name: "stale result on a node with the upgrading label", phase: tupprv1alpha1.JobPhasePreHook, batchNodes: []string{fakeNodeA}, completedAt: stale,
+			touch: map[string]func(*corev1.Node){fakeNodeA: label}, wantNodes: []string{fakeNodeA},
+		},
+		{
+			name: "stale result on the node left over from a batch", phase: tupprv1alpha1.JobPhasePreHook, batchNodes: []string{fakeNodeA, fakeNodeB}, completedAt: stale,
+			completed: []string{fakeNodeA}, wantNodes: []string{fakeNodeB},
 		},
 	}
 	for _, tt := range tests {
@@ -476,10 +528,11 @@ func TestPreBatchHooks_StartedBatch(t *testing.T) {
 			f := newPreBatchFixture(t,
 				withPreBatchHooks(nil, preBatchHook(testHookDRBD)),
 				withHealthChecks(nodeCheck()),
-				withPhase(tupprv1alpha1.JobPhaseDraining),
+				withPrePullDisabled, // a pre-pull would void the result by itself
+				withPhase(tt.phase),
 				withPreBatchState(&tupprv1alpha1.PreBatchHookStatus{Nodes: tt.batchNodes, Index: 1, CompletedAt: &tt.completedAt, BatchStarted: true}),
+				withCompletedNodes(tt.completed...),
 				func(tu *tupprv1alpha1.TalosUpgrade) {
-					tu.Status.CompletedNodes = tt.completed
 					if tt.tupprDrains {
 						tu.Spec.Drain = &tupprv1alpha1.DrainSpec{Enabled: true}
 					}
@@ -488,41 +541,35 @@ func TestPreBatchHooks_StartedBatch(t *testing.T) {
 				f.tc.nodeVersions[map[string]string{fakeNodeA: testNodeIP1, fakeNodeB: testNodeIP2}[done]] = fakeTalosVersion
 			}
 			for name, touch := range tt.touch {
-				node := &corev1.Node{}
-				if err := f.cl.Get(context.Background(), client.ObjectKey{Name: name}, node); err != nil {
-					t.Fatalf("get node: %v", err)
-				}
-				touch(node)
-				if err := f.cl.Update(context.Background(), node); err != nil {
-					t.Fatalf("update node: %v", err)
-				}
+				f.updateNode(t, name, touch)
 			}
 
 			f.reconcile(t)
 
 			st := f.status(t)
-			if tt.wantGated {
-				if st.Phase != tupprv1alpha1.JobPhasePreHook || st.PreBatchHooks == nil || st.PreBatchHooks.BatchStarted || f.hc.calls != 1 {
-					t.Fatalf("expected the checks and hooks to run again, got phase %s, state %+v, %d check calls", st.Phase, st.PreBatchHooks, f.hc.calls)
+			if tt.wantNodes == nil {
+				if st.Phase != tupprv1alpha1.JobPhaseUpgrading || f.hc.calls != 0 || len(listHookJobs(t, f.cl, hookPhasePreBatch)) != 0 {
+					t.Fatalf("expected the batch to start without checks or hooks, got %s (%s), %d check calls", st.Phase, st.Message, f.hc.calls)
 				}
 				return
 			}
-			// Draining when tuppr drains (the fake client can't finish one),
-			// Upgrading otherwise: either way past the pre-batch gate.
-			if st.Phase != tupprv1alpha1.JobPhaseUpgrading && st.Phase != tupprv1alpha1.JobPhaseDraining {
-				t.Fatalf("expected the started batch to proceed, got %s (%s)", st.Phase, st.Message)
+			if st.Phase != tupprv1alpha1.JobPhasePreHook || st.PreBatchHooks == nil || st.PreBatchHooks.CompletedAt != nil || f.hc.calls != 1 {
+				t.Fatalf("expected the checks and hooks to run again, got phase %s, state %+v, %d check calls", st.Phase, st.PreBatchHooks, f.hc.calls)
 			}
-			if f.hc.calls != 0 || len(listHookJobs(t, f.cl, hookPhasePreBatch)) != 0 {
-				t.Fatalf("expected neither checks nor hooks for a started batch, got %d check calls", f.hc.calls)
+			if got, want := hookEnv(onePreBatchJob(t, f.cl), constants.PreBatchNodesEnv), strings.Join(tt.wantNodes, ","); got != want {
+				t.Fatalf("expected the hook to run for %s, got %q", want, got)
+			}
+			if jobs := listUpgradeJobs(t, f.cl); len(jobs) != 0 {
+				t.Fatalf("expected no upgrade job on the old result, got %d", len(jobs))
 			}
 		})
 	}
 }
 
 // With more pending nodes than the parallelism, the leftover node of a
-// half-started batch isn't regrouped with a new node and gated again: the
-// started batch [a, b] lost b's upgrade Job create, a finished, and the next
-// pending pair is [b, c].
+// half-started batch isn't regrouped with a new node: the started batch [a, b]
+// lost b's upgrade Job create, a finished, and the next pending pair is [b, c].
+// The hooks run again for b, and b then starts alone on their result.
 func TestPreBatchHooks_HalfStartedBatchResumesAlone(t *testing.T) {
 	stale := metav1.Time{Time: time.Date(2026, 10, 31, 11, 0, 0, 0, time.UTC)}
 	f := newPreBatchFixture(t,
@@ -531,33 +578,509 @@ func TestPreBatchHooks_HalfStartedBatchResumesAlone(t *testing.T) {
 		withParallelism(2),
 		withPhase(tupprv1alpha1.JobPhasePending),
 		withPreBatchState(&tupprv1alpha1.PreBatchHookStatus{Nodes: []string{fakeNodeA, fakeNodeB}, Index: 1, CompletedAt: &stale, BatchStarted: true}),
-		func(tu *tupprv1alpha1.TalosUpgrade) {
-			tu.Spec.Drain = &tupprv1alpha1.DrainSpec{Enabled: true}
-			tu.Status.CompletedNodes = []string{fakeNodeA}
-		})
+		withCompletedNodes(fakeNodeA))
 	f.tc.nodeVersions[testNodeIP1] = fakeTalosVersion
 	f.tc.nodeVersions[testNodeIP3] = testV110Talos
 	f.tc.installImages[testNodeIP3] = testFactoryInstaller
 	if err := f.cl.Create(context.Background(), newNode(fakeNodeC, testNodeIP3)); err != nil {
 		t.Fatalf("create node-c: %v", err)
 	}
-	nodeB := &corev1.Node{}
-	if err := f.cl.Get(context.Background(), client.ObjectKey{Name: fakeNodeB}, nodeB); err != nil {
-		t.Fatalf("get node-b: %v", err)
-	}
-	nodeB.Spec.Unschedulable = true
-	if err := f.cl.Update(context.Background(), nodeB); err != nil {
-		t.Fatalf("cordon node-b: %v", err)
-	}
 
 	f.reconcile(t)
-
-	st := f.status(t)
-	if st.Phase != tupprv1alpha1.JobPhaseDraining || f.hc.calls != 0 || len(listHookJobs(t, f.cl, hookPhasePreBatch)) != 0 {
-		t.Fatalf("expected node-b to resume without checks or hooks, got phase %s (%s), %d check calls", st.Phase, st.Message, f.hc.calls)
+	job := onePreBatchJob(t, f.cl)
+	if got := hookEnv(job, constants.PreBatchNodesEnv); got != fakeNodeB || f.hc.calls != 1 {
+		t.Fatalf("expected the checks and hook to run again for %s, got %q, %d check calls", fakeNodeB, got, f.hc.calls)
 	}
-	if !slices.Equal(st.CurrentNodes, []string{fakeNodeB}) {
-		t.Fatalf("expected the batch to be %s alone, got %v", fakeNodeB, st.CurrentNodes)
+	markJobSucceeded(t, f.cl, job)
+	f.reconcile(t)
+	f.reconcile(t)
+
+	jobs := listUpgradeJobs(t, f.cl)
+	if len(jobs) != 1 || jobs[0].Labels[targetNodeLabelKey] != fakeNodeB {
+		t.Fatalf("expected %s to start alone, got %d upgrade jobs, status %+v", fakeNodeB, len(jobs), f.status(t))
+	}
+}
+
+// completeHook runs the single pre-batch hook of the next batch to success and
+// returns its Job, leaving the batch to start on the next reconcile.
+func (f *preBatchFixture) completeHook(t *testing.T) batchv1.Job {
+	t.Helper()
+	f.reconcile(t)
+	job := onePreBatchJob(t, f.cl)
+	markJobSucceeded(t, f.cl, job)
+	f.reconcile(t)
+	if st := f.status(t); st.Phase != tupprv1alpha1.JobPhasePreHook || st.PreBatchHooks == nil || st.PreBatchHooks.CompletedAt == nil {
+		t.Fatalf("expected the hook complete in PreHook, got phase %s (%s), state %+v", st.Phase, st.Message, st.PreBatchHooks)
+	}
+	return job
+}
+
+// expectRerun reconciles once and checks that it runs the health checks and
+// the hook again instead of starting the batch on old's result, then lets the
+// new result start the batch.
+func (f *preBatchFixture) expectRerun(t *testing.T, old batchv1.Job) {
+	t.Helper()
+	checks := f.hc.calls
+	f.reconcile(t)
+	if jobs := listUpgradeJobs(t, f.cl); len(jobs) != 0 {
+		t.Fatalf("expected no upgrade job on the old result, got %d", len(jobs))
+	}
+	if f.hc.calls != checks+1 {
+		t.Fatalf("expected the health checks before the re-run, got %d more calls", f.hc.calls-checks)
+	}
+	job := onePreBatchJob(t, f.cl)
+	if job.Name == old.Name {
+		t.Fatalf("expected a new hook job, got %s again", job.Name)
+	}
+	markJobSucceeded(t, f.cl, job)
+	f.reconcile(t)
+	f.reconcile(t)
+	if jobs := listUpgradeJobs(t, f.cl); len(jobs) != 1 {
+		t.Fatalf("expected the new result to start the batch, got %d upgrade jobs, status %+v", len(jobs), f.status(t))
+	}
+}
+
+// Whatever parks the run between the hooks' success and the batch start voids
+// the result, however short the park: the clock doesn't move here.
+func TestPreBatchHooks_ParkVoidsResult(t *testing.T) {
+	tests := []struct {
+		name      string
+		park      func(*testing.T, *preBatchFixture)
+		unpark    func(*testing.T, *preBatchFixture)
+		wantPhase tupprv1alpha1.JobPhase
+	}{
+		{
+			name: "unreachable node",
+			park: func(_ *testing.T, f *preBatchFixture) {
+				f.tc.nodeVersionErrs = map[string]error{testNodeIP2: errors.New("dial tcp: i/o timeout")}
+			},
+			unpark:    func(_ *testing.T, f *preBatchFixture) { f.tc.nodeVersionErrs = nil },
+			wantPhase: tupprv1alpha1.JobPhasePending,
+		},
+		{
+			name: "cluster health",
+			park: func(_ *testing.T, f *preBatchFixture) {
+				f.tc.machineReadyErrs = map[string]error{testNodeIP2: errors.New("booting")}
+			},
+			unpark:    func(_ *testing.T, f *preBatchFixture) { f.tc.machineReadyErrs = nil },
+			wantPhase: tupprv1alpha1.JobPhaseHealthChecking,
+		},
+		{
+			name: "control-plane slot",
+			park: func(t *testing.T, f *preBatchFixture) {
+				for _, name := range []string{fakeNodeA, fakeNodeB} {
+					f.updateNode(t, name, func(n *corev1.Node) { n.Labels = map[string]string{controlPlaneLabel: ""} })
+				}
+				f.updateNode(t, fakeNodeB, func(n *corev1.Node) { n.Labels[constants.NodeUpgradingLabel] = upgradingLabelValue })
+			},
+			unpark: func(t *testing.T, f *preBatchFixture) {
+				f.updateNode(t, fakeNodeB, func(n *corev1.Node) { delete(n.Labels, constants.NodeUpgradingLabel) })
+			},
+			wantPhase: tupprv1alpha1.JobPhasePending,
+		},
+		{
+			name:      "closed maintenance window",
+			park:      func(t *testing.T, f *preBatchFixture) { f.closeWindow(t) },
+			unpark:    func(t *testing.T, f *preBatchFixture) { f.setMaintenance(t, nil) },
+			wantPhase: tupprv1alpha1.JobPhaseMaintenanceWindow,
+		},
+		{
+			name: "failed pre-pull",
+			park: func(t *testing.T, f *preBatchFixture) {
+				f.forgetPrePulls(t)
+				f.tc.pullErr = errors.New("registry down")
+			},
+			unpark:    func(_ *testing.T, f *preBatchFixture) { f.tc.pullErr = nil },
+			wantPhase: tupprv1alpha1.JobPhasePending,
+		},
+		{
+			name: "unavailable image",
+			park: func(_ *testing.T, f *preBatchFixture) {
+				f.r.ImageChecker = &mockImageChecker{err: errors.New("registry down")}
+			},
+			unpark:    func(_ *testing.T, f *preBatchFixture) { f.r.ImageChecker = &mockImageChecker{} },
+			wantPhase: tupprv1alpha1.JobPhasePending,
+		},
+		{
+			name: "failed upgrade Job create",
+			park: func(_ *testing.T, f *preBatchFixture) {
+				f.r.Client = interceptor.NewClient(f.cl.(client.WithWatch), interceptor.Funcs{
+					Create: func(context.Context, client.WithWatch, client.Object, ...client.CreateOption) error {
+						return errors.New("apiserver unavailable")
+					},
+				})
+			},
+			unpark:    func(_ *testing.T, f *preBatchFixture) { f.r.Client = f.cl },
+			wantPhase: tupprv1alpha1.JobPhasePending,
+		},
+		{
+			name:      "suspend",
+			park:      func(t *testing.T, f *preBatchFixture) { f.setSuspend(t, true) },
+			unpark:    func(t *testing.T, f *preBatchFixture) { f.setSuspend(t, false) },
+			wantPhase: tupprv1alpha1.JobPhasePending,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			f := newPreBatchFixture(t, withPreBatchHooks(nil, preBatchHook(testHookDRBD)), withHealthChecks(nodeCheck()))
+			old := f.completeHook(t)
+
+			tt.park(t, f)
+			f.reconcile(t)
+			if st := f.status(t); st.Phase != tt.wantPhase || len(listUpgradeJobs(t, f.cl)) != 0 {
+				t.Fatalf("expected the run parked in %s, got %s (%s)", tt.wantPhase, st.Phase, st.Message)
+			}
+
+			tt.unpark(t, f)
+			f.expectRerun(t, old)
+		})
+	}
+}
+
+// A pre-pull that succeeds goes on to the batch in the same pass, but it can
+// take minutes and other plans may run meanwhile.
+func TestPreBatchHooks_PrePullVoidsResult(t *testing.T) {
+	f := newPreBatchFixture(t, withPreBatchHooks(nil, preBatchHook(testHookDRBD)), withHealthChecks(nodeCheck()))
+	old := f.completeHook(t)
+
+	f.forgetPrePulls(t)
+	f.expectRerun(t, old)
+}
+
+// Health checks run between two hooks. If they park the run there, the hooks
+// that had succeeded run again too.
+func TestPreBatchHooks_HealthCheckParkVoidsEarlierHooks(t *testing.T) {
+	f := newPreBatchFixture(t,
+		withPreBatchHooks(nil, preBatchHook(testHookDRBD), preBatchHook(testHookPrimary)),
+		withHealthChecks(nodeCheck()))
+	f.reconcile(t)
+	markJobSucceeded(t, f.cl, onePreBatchJob(t, f.cl))
+	f.reconcile(t)
+
+	f.hc.err = errors.New("node not ready")
+	f.reconcile(t)
+	if st := f.status(t); st.Phase != tupprv1alpha1.JobPhaseHealthChecking || st.PreBatchHooks.Index != 1 {
+		t.Fatalf("expected the health checks to hold the second hook, got %s, state %+v", st.Phase, st.PreBatchHooks)
+	}
+
+	f.hc.err = nil
+	f.reconcile(t)
+	if got := onePreBatchJob(t, f.cl).Labels[hookNameLabel]; got != testHookDRBD {
+		t.Fatalf("expected the hooks to start over from %s, got %s", testHookDRBD, got)
+	}
+}
+
+// Starting over because the second hook's retry was parked doesn't restart the
+// retry timeout.
+func TestPreBatchHooks_StartingOverKeepsFirstFailureTime(t *testing.T) {
+	f := newPreBatchFixture(t,
+		withPreBatchHooks(nil, preBatchHook(testHookDRBD), preBatchHook(testHookPrimary)),
+		withHealthChecks(nodeCheck()))
+	f.reconcile(t)
+	markJobSucceeded(t, f.cl, onePreBatchJob(t, f.cl))
+	f.reconcile(t)
+	f.reconcile(t)
+	markJobFailed(t, f.cl, onePreBatchJob(t, f.cl))
+	f.reconcile(t)
+	first := f.clock.t
+
+	f.clock.t = f.clock.t.Add(defaultPreBatchRetryInterval)
+	f.hc.err = errors.New("node not ready")
+	f.reconcile(t)
+	f.hc.err = nil
+	f.reconcile(t)
+
+	state := f.status(t).PreBatchHooks
+	if state == nil || state.Index != 0 || state.FailingSince == nil || !state.FailingSince.Time.Equal(first) {
+		t.Fatalf("expected the hooks started over, failing since %s, got %+v", first, state)
+	}
+}
+
+// An undisturbed run stays in PreHook from the last hook to the batch start,
+// so every hook runs exactly once for each batch.
+func TestPreBatchHooks_UndisturbedRunRunsEachHookOncePerBatch(t *testing.T) {
+	f := newPreBatchFixture(t,
+		withPreBatchHooks(nil, preBatchHook(testHookDRBD), preBatchHook(testHookPrimary)),
+		withHealthChecks(nodeCheck()))
+	runs := map[string]int{}
+	f.r.APIReader = f.cl
+	f.r.Client = interceptor.NewClient(f.cl.(client.WithWatch), interceptor.Funcs{
+		Create: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.CreateOption) error {
+			if job, ok := obj.(*batchv1.Job); ok && job.Labels[hookPhaseLabel] == hookPhasePreBatch {
+				runs[job.Labels[hookNameLabel]+" "+hookEnv(*job, constants.PreBatchNodesEnv)]++
+			}
+			return c.Create(ctx, obj, opts...)
+		},
+	})
+
+	nodeIPs := map[string]string{fakeNodeA: testNodeIP1, fakeNodeB: testNodeIP2}
+	for range 40 {
+		f.clock.t = f.clock.t.Add(10 * time.Second)
+		f.reconcile(t)
+		if f.status(t).Phase == tupprv1alpha1.JobPhaseCompleted {
+			break
+		}
+		for _, job := range listJobs(t, f.cl) {
+			if job.Status.Succeeded > 0 {
+				continue
+			}
+			if ip, ok := nodeIPs[job.Labels[targetNodeLabelKey]]; ok {
+				f.tc.nodeVersions[ip] = fakeTalosVersion
+			}
+			markJobSucceeded(t, f.cl, job)
+		}
+	}
+
+	if st := f.status(t); st.Phase != tupprv1alpha1.JobPhaseCompleted {
+		t.Fatalf("expected the run to complete, got %s (%s)", st.Phase, st.Message)
+	}
+	want := map[string]int{
+		testHookDRBD + " " + fakeNodeA:    1,
+		testHookPrimary + " " + fakeNodeA: 1,
+		testHookDRBD + " " + fakeNodeB:    1,
+		testHookPrimary + " " + fakeNodeB: 1,
+	}
+	if !maps.Equal(runs, want) {
+		t.Fatalf("expected each hook once per batch, got %v", runs)
+	}
+}
+
+// While a run is suspended another plan may take the turn, so the resumed run
+// waits for it with its hook state kept, whatever that state is.
+func TestPreBatchHooks_ResumeWaitsForOtherPlan(t *testing.T) {
+	retry := &tupprv1alpha1.HookRetrySpec{Timeout: &metav1.Duration{Duration: time.Minute}}
+	failing := func(f *preBatchFixture, t *testing.T) {
+		markJobFailed(t, f.cl, onePreBatchJob(t, f.cl))
+		f.reconcile(t)
+	}
+	tests := []struct {
+		name     string
+		before   func(*preBatchFixture, *testing.T) // before the suspend
+		during   func(*preBatchFixture, *testing.T) // while suspended
+		wantFail bool                               // the run fails once it has the turn
+	}{
+		{
+			name:   "hook succeeded",
+			during: func(f *preBatchFixture, t *testing.T) { markJobSucceeded(t, f.cl, onePreBatchJob(t, f.cl)) },
+		},
+		{
+			name:   "hook failed",
+			during: func(f *preBatchFixture, t *testing.T) { markJobFailed(t, f.cl, onePreBatchJob(t, f.cl)) },
+		},
+		{
+			name:     "retry deadline passed",
+			before:   failing,
+			during:   func(f *preBatchFixture, _ *testing.T) { f.clock.t = f.clock.t.Add(2 * time.Minute) },
+			wantFail: true,
+		},
+		{
+			name: "failure recorded",
+			during: func(f *preBatchFixture, t *testing.T) {
+				tu := getTalosUpgrade(t, f.cl, "tu")
+				tu.Status.PreBatchHooks.Job = ""
+				tu.Status.PreBatchHooks.Failed = true
+				if err := f.cl.Status().Update(context.Background(), tu); err != nil {
+					t.Fatalf("record failure: %v", err)
+				}
+			},
+			wantFail: true,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			f := newPreBatchFixture(t,
+				withHooks(nil, []tupprv1alpha1.HookSpec{cephNoutHook("unset-noout", "unset")}),
+				withPreBatchHooks(retry, preBatchHook(testHookDRBD)))
+			f.reconcile(t)
+			if tt.before != nil {
+				tt.before(f, t)
+			}
+			f.setSuspend(t, true)
+			f.reconcile(t)
+			tt.during(f, t)
+
+			other := newTalosUpgrade("other", withFinalizer, withPhase(tupprv1alpha1.JobPhaseUpgrading))
+			if err := f.cl.Create(context.Background(), other); err != nil {
+				t.Fatalf("create other plan: %v", err)
+			}
+			f.setSuspend(t, false)
+			state, jobs := f.status(t).PreBatchHooks, len(listJobs(t, f.cl))
+			for range 2 {
+				f.reconcile(t)
+				st := f.status(t)
+				if st.Phase != tupprv1alpha1.JobPhasePending || !strings.Contains(st.Message, "TalosUpgrade plan 'other'") {
+					t.Fatalf("expected the run to wait for the other plan, got %s (%s)", st.Phase, st.Message)
+				}
+				if !equality.Semantic.DeepEqual(st.PreBatchHooks, state) || len(listJobs(t, f.cl)) != jobs {
+					t.Fatalf("expected the hook state and jobs kept while waiting, got %+v, want %+v", st.PreBatchHooks, state)
+				}
+			}
+
+			if err := f.cl.Delete(context.Background(), other); err != nil {
+				t.Fatalf("delete other plan: %v", err)
+			}
+			if err := f.cl.Get(context.Background(), client.ObjectKeyFromObject(other), other); err == nil {
+				other.Finalizers = nil
+				if err := f.cl.Update(context.Background(), other); err != nil {
+					t.Fatalf("release other plan: %v", err)
+				}
+			}
+			f.reconcile(t)
+			st := f.status(t)
+			if gotFail := st.Phase == tupprv1alpha1.JobPhasePostHook; gotFail != tt.wantFail || !st.Phase.IsActive() {
+				t.Fatalf("expected the run to take the turn (failing: %t), got %s (%s)", tt.wantFail, st.Phase, st.Message)
+			}
+		})
+	}
+}
+
+// A hook that finished while the run was suspended: its success says nothing
+// about now, its failure still counts from when it failed.
+func TestPreBatchHooks_HookFinishedDuringSuspend(t *testing.T) {
+	t.Run("success runs again", func(t *testing.T) {
+		f := newPreBatchFixture(t, withPreBatchHooks(nil, preBatchHook(testHookDRBD)), withHealthChecks(nodeCheck()))
+		f.reconcile(t)
+		old := onePreBatchJob(t, f.cl)
+		f.setSuspend(t, true)
+		f.reconcile(t)
+		markJobSucceeded(t, f.cl, old)
+		f.setSuspend(t, false)
+
+		f.reconcile(t)
+		if st := f.status(t); st.PreBatchHooks != nil || len(listJobs(t, f.cl)) != 0 {
+			t.Fatalf("expected the result and its job discarded, got %+v", st.PreBatchHooks)
+		}
+		f.expectRerun(t, old)
+	})
+
+	t.Run("failure keeps the first failure time", func(t *testing.T) {
+		f := newPreBatchFixture(t, withPreBatchHooks(nil, preBatchHook(testHookDRBD)))
+		f.reconcile(t)
+		markJobFailed(t, f.cl, onePreBatchJob(t, f.cl))
+		f.reconcile(t)
+		first := f.clock.t
+		f.clock.t = f.clock.t.Add(defaultPreBatchRetryInterval)
+		f.reconcile(t)
+		job := onePreBatchJob(t, f.cl)
+		f.setSuspend(t, true)
+		f.reconcile(t)
+		markJobFailed(t, f.cl, job)
+		f.clock.t = f.clock.t.Add(time.Minute)
+		f.setSuspend(t, false)
+
+		f.reconcile(t)
+		st := f.status(t)
+		if state := st.PreBatchHooks; st.Phase != tupprv1alpha1.JobPhasePreHook || state == nil || state.FailingSince == nil || !state.FailingSince.Time.Equal(first) || state.RetryAt == nil {
+			t.Fatalf("expected a retry failing since %s, got %s, state %+v", first, st.Phase, state)
+		}
+	})
+}
+
+// A suspend while the second hook runs voids the first one's success, so the
+// hooks start over once the running Job is done, however it ends.
+func TestPreBatchHooks_SuspendDuringSecondHookStartsOver(t *testing.T) {
+	for name, finish := range map[string]func(*testing.T, client.Client, batchv1.Job){
+		"second hook succeeds": markJobSucceeded,
+		"second hook fails":    markJobFailed,
+	} {
+		for _, finishedBeforeResume := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s, finished before resume %t", name, finishedBeforeResume), func(t *testing.T) {
+				f := newPreBatchFixture(t, withPreBatchHooks(nil, preBatchHook(testHookDRBD), preBatchHook(testHookPrimary)))
+				f.reconcile(t)
+				markJobSucceeded(t, f.cl, onePreBatchJob(t, f.cl))
+				f.reconcile(t)
+				f.reconcile(t)
+				second := onePreBatchJob(t, f.cl)
+				f.setSuspend(t, true)
+				f.reconcile(t)
+				if finishedBeforeResume {
+					finish(t, f.cl, second)
+				}
+				f.setSuspend(t, false)
+
+				if !finishedBeforeResume {
+					for range 2 {
+						f.reconcile(t)
+						if st := f.status(t); !st.Phase.IsActive() || onePreBatchJob(t, f.cl).Name != second.Name {
+							t.Fatalf("expected the running hook kept with the turn held, got %s (%s)", st.Phase, st.Message)
+						}
+					}
+					finish(t, f.cl, second)
+				}
+				f.reconcile(t)
+				f.clock.t = f.clock.t.Add(defaultPreBatchRetryInterval)
+				f.reconcile(t)
+				if got := onePreBatchJob(t, f.cl).Labels[hookNameLabel]; got != testHookDRBD {
+					t.Fatalf("expected the hooks to start over from %s, got %s", testHookDRBD, got)
+				}
+			})
+		}
+	}
+}
+
+// Deleting a hook Job can wake the controller before its cache has the status
+// written with it. It must wait for the cache instead of acting on the old
+// status.
+func TestPreBatchHooks_StaleCacheWaits(t *testing.T) {
+	tests := []struct {
+		name string
+		// advance moves the live status on from the one the cache keeps.
+		advance func(*preBatchFixture, *testing.T)
+	}{
+		{
+			name: "hook succeeded",
+			advance: func(f *preBatchFixture, t *testing.T) {
+				markJobSucceeded(t, f.cl, onePreBatchJob(t, f.cl))
+				f.reconcile(t)
+			},
+		},
+		{
+			name: "hook failed",
+			advance: func(f *preBatchFixture, t *testing.T) {
+				markJobFailed(t, f.cl, onePreBatchJob(t, f.cl))
+				f.reconcile(t)
+			},
+		},
+		{
+			name: "run left PreHook",
+			advance: func(f *preBatchFixture, t *testing.T) {
+				tu := getTalosUpgrade(t, f.cl, "tu")
+				tu.Status.Phase = tupprv1alpha1.JobPhaseHealthChecking
+				if err := f.cl.Status().Update(context.Background(), tu); err != nil {
+					t.Fatalf("update status: %v", err)
+				}
+			},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			f := newPreBatchFixture(t, withPreBatchHooks(nil, preBatchHook(testHookDRBD)), withHealthChecks(nodeCheck()))
+			f.reconcile(t)
+			cached := getTalosUpgrade(t, f.cl, "tu")
+			tt.advance(f, t)
+
+			f.r.APIReader = f.cl
+			f.r.Client = interceptor.NewClient(f.cl.(client.WithWatch), interceptor.Funcs{
+				Get: func(ctx context.Context, c client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+					if tu, ok := obj.(*tupprv1alpha1.TalosUpgrade); ok {
+						cached.DeepCopyInto(tu)
+						return nil
+					}
+					return c.Get(ctx, key, obj, opts...)
+				},
+			})
+			live, jobs, checks := f.status(t), len(listJobs(t, f.cl)), f.hc.calls
+
+			if result := reconcileTalos(t, f.r, "tu"); result.RequeueAfter != time.Second {
+				t.Fatalf("expected a retry in 1s, got %v", result.RequeueAfter)
+			}
+			if st := f.status(t); !equality.Semantic.DeepEqual(st, live) {
+				t.Fatalf("expected the live status untouched, got %+v, want %+v", st, live)
+			}
+			if got := len(listJobs(t, f.cl)); got != jobs || f.hc.calls != checks {
+				t.Fatalf("expected no job or health check, got %d jobs (had %d), %d check calls (had %d)", got, jobs, f.hc.calls, checks)
+			}
+		})
 	}
 }
 
@@ -776,26 +1299,13 @@ func TestPreBatchHooks_SuspendKeepsRunningHook(t *testing.T) {
 	f.reconcile(t)
 	job := onePreBatchJob(t, f.cl)
 
-	setSuspend := func(on bool) {
-		t.Helper()
-		tu := getTalosUpgrade(t, f.cl, "tu")
-		if on {
-			tu.Annotations = map[string]string{constants.SuspendAnnotation: "true"}
-		} else {
-			delete(tu.Annotations, constants.SuspendAnnotation)
-		}
-		if err := f.cl.Update(context.Background(), tu); err != nil {
-			t.Fatalf("update suspend annotation: %v", err)
-		}
-	}
-
-	setSuspend(true)
+	f.setSuspend(t, true)
 	f.reconcile(t)
 	if st := f.status(t); st.Phase != tupprv1alpha1.JobPhasePending || st.PreBatchHooks == nil || st.PreBatchHooks.Job != job.Name {
 		t.Fatalf("expected Pending with the hook state kept, got phase %s, state %+v", st.Phase, st.PreBatchHooks)
 	}
 
-	setSuspend(false)
+	f.setSuspend(t, false)
 	f.reconcile(t)
 	st := f.status(t)
 	if st.Phase != tupprv1alpha1.JobPhasePreHook || st.PreBatchHooks.Job != job.Name {
@@ -815,7 +1325,7 @@ func TestPreBatchHooks_RunResetsClearState(t *testing.T) {
 		{
 			name: "reset annotation",
 			opt: func(tu *tupprv1alpha1.TalosUpgrade) {
-				tu.Annotations = map[string]string{constants.ResetAnnotation: "now"}
+				tu.Annotations = map[string]string{constants.ResetAnnotation: testResetValue}
 			},
 		},
 		{
