@@ -127,6 +127,145 @@ apply_cr() {
     done
 }
 
+# Runs in the hook container. Every run creates its own ConfigMap, so a repeated
+# run shows up as an extra one. A run that finds its node cordoned is recorded
+# before it fails, so the retry can't hide it.
+# shellcheck disable=SC2016  # expanded in the hook container
+PREBATCH_RECORD_SCRIPT='
+unschedulable=$(kubectl get node "$TUPPR_NODES" -o jsonpath="{.spec.unschedulable}")
+kubectl create configmap "e2e-prebatch-$(hostname)" \
+    --from-literal=node="$TUPPR_NODES" \
+    --from-literal=unschedulable="${unschedulable:-false}"
+[ "$unschedulable" != true ]
+'
+
+apply_prebatch_upgrade() {
+    local script=$1
+    # JSON, so a multi-line script stays valid in the YAML template.
+    PREBATCH_COMMAND=$(jq -cn --arg script "$script" '["sh", "-euc", $script]')
+    PREBATCH_RETRY_TIMEOUT=$2
+    export TALOS_UPGRADE_VERSION PREBATCH_COMMAND PREBATCH_RETRY_TIMEOUT
+    apply_cr "${CR_TEMPLATES_DIR}/talos-upgrade-prebatch.yaml"
+}
+
+# Wait for the TalosUpgrade to fail, checking all along that no node is cordoned
+# and no upgrade Job exists: both could be gone again by the end.
+wait_for_failure_without_disruption() {
+    local name=$1
+    local timeout_seconds=$2
+    local deadline=$((SECONDS + timeout_seconds))
+    local phase last_phase="" cordoned upgrade_jobs
+
+    log "Waiting for talosupgrade/$name to fail (timeout: ${timeout_seconds}s)..."
+    while [[ $SECONDS -lt $deadline ]]; do
+        # Read before the checks, so they also cover the moment it failed.
+        phase=$(kubectl get talosupgrade "$name" -o jsonpath='{.status.phase}')
+        if [[ "$phase" != "$last_phase" ]]; then
+            log "talosupgrade/$name phase: $phase"
+            last_phase=$phase
+        fi
+
+        cordoned=$(kubectl get nodes -o json |
+            jq -r '[.items[] | select(.spec.unschedulable) | .metadata.name] | join(", ")')
+        if [[ -n "$cordoned" ]]; then
+            log "ERROR: Node(s) cordoned despite the failing preBatch hook: $cordoned"
+            return 1
+        fi
+
+        upgrade_jobs=$(kubectl get jobs -n tuppr-system -l app.kubernetes.io/name=talos-upgrade -o name)
+        if [[ -n "$upgrade_jobs" ]]; then
+            log "ERROR: Upgrade Job created despite the failing preBatch hook: $upgrade_jobs"
+            return 1
+        fi
+
+        case "$phase" in
+            Failed)
+                log "talosupgrade/$name failed without touching a node"
+                return 0
+                ;;
+            Completed)
+                log "ERROR: talosupgrade/$name completed despite the failing preBatch hook"
+                return 1
+                ;;
+        esac
+
+        sleep 2
+    done
+
+    log "ERROR: Timeout waiting for talosupgrade/$name to fail"
+    kubectl get talosupgrade "$name" -o yaml
+    return 1
+}
+
+run_failing_prebatch_hook() {
+    log "============================================"
+    log "Starting failing preBatch hook test"
+    log "============================================"
+
+    local old_version hook_failed
+    old_version=$(kubectl get nodes -o json |
+        jq -r '.items[0].status.nodeInfo.osImage | capture("\\((?<version>v[^)]+)\\)").version')
+    if [[ "$old_version" == "$TALOS_UPGRADE_VERSION" ]]; then
+        log "ERROR: Nodes already run $TALOS_UPGRADE_VERSION, so there is no upgrade to block"
+        return 1
+    fi
+
+    log "Creating TalosUpgrade CR with a preBatch hook that always fails..."
+    apply_prebatch_upgrade "exit 1" 30s
+
+    wait_for_failure_without_disruption e2e-talos-upgrade 600
+
+    # Failed for the hook, not for something else on the way there.
+    hook_failed=$(kubectl get talosupgrade e2e-talos-upgrade -o jsonpath='{.status.preBatchHooks.failed}')
+    if [[ "$hook_failed" != "true" ]]; then
+        log "ERROR: TalosUpgrade did not fail because of its preBatch hook"
+        kubectl get talosupgrade e2e-talos-upgrade -o yaml
+        return 1
+    fi
+    verify_talos_version "$old_version"
+
+    kubectl delete talosupgrade e2e-talos-upgrade --timeout=2m
+
+    log "============================================"
+    log "Failing preBatch hook test PASSED"
+    log "============================================"
+}
+
+verify_prebatch_runs() {
+    log "Verifying the preBatch hook ran exactly once per node..."
+
+    local expected actual
+    expected=$(kubectl get nodes -o json | jq -c '[.items[].metadata.name] | sort')
+    actual=$(kubectl get configmaps -n tuppr-system -o json |
+        jq -c '[.items[] | select(.metadata.name | startswith("e2e-prebatch-")) | .data.node] | sort')
+
+    if [[ "$actual" != "$expected" ]]; then
+        log "ERROR: preBatch hook ran for $actual, expected $expected"
+        kubectl get configmaps -n tuppr-system -o yaml
+        return 1
+    fi
+
+    log "preBatch hook ran exactly once for each of $actual"
+    return 0
+}
+
+run_talos_upgrade_with_prebatch_hook() {
+    log "============================================"
+    log "Starting TalosUpgrade test with a preBatch hook"
+    log "============================================"
+
+    log "Creating TalosUpgrade CR with a preBatch hook that records its runs..."
+    apply_prebatch_upgrade "$PREBATCH_RECORD_SCRIPT" 5m
+
+    wait_for_cr_completed talosupgrade e2e-talos-upgrade 1200
+    verify_talos_version "$TALOS_UPGRADE_VERSION"
+    verify_prebatch_runs
+
+    log "============================================"
+    log "TalosUpgrade test with a preBatch hook PASSED"
+    log "============================================"
+}
+
 run_talos_upgrade() {
     log "============================================"
     log "Starting TalosUpgrade test"
@@ -300,7 +439,16 @@ main() {
     trap 'kill "$STERN_PID" "$WATCH_TALOS_PID" "$WATCH_K8S_PID" 2>/dev/null || true' EXIT
 
     case "$UPGRADE_KIND" in
-        talos) run_talos_upgrade ;;
+        talos)
+            # Three nodes, so a hook that runs once per run rather than once per
+            # node shows.
+            if [[ "$CLUSTER_NAME" == tuppr-e2e-3cp-0w ]]; then
+                run_failing_prebatch_hook
+                run_talos_upgrade_with_prebatch_hook
+            else
+                run_talos_upgrade
+            fi
+            ;;
         kubernetes) run_kubernetes_upgrade ;;
     esac
 

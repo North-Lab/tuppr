@@ -124,7 +124,7 @@
           "type": "string"
         },
         "repository": {
-          "default": "ghcr.io/home-operations/tuppr",
+          "default": "ghcr.io/north-lab/tuppr",
           "description": "Image repository.",
           "title": "repository",
           "type": "string"

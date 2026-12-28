@@ -13,7 +13,7 @@ tests:
     asserts:
       - matchRegex:
           path: spec.template.spec.containers[0].image
-          pattern: ^ghcr\.io/home-operations/tuppr:\d+\.\d+\.\d+$
+          pattern: ^ghcr\.io/north-lab/tuppr:\d+\.\d+\.\d+$
 
   - it: should use custom image tag
     set:
@@ -21,7 +21,7 @@ tests:
     asserts:
       - equal:
           path: spec.template.spec.containers[0].image
-          value: ghcr.io/home-operations/tuppr:1.2.3
+          value: ghcr.io/north-lab/tuppr:1.2.3
 
   - it: should pin the image by digest when set, overriding the tag
     set:
@@ -30,7 +30,7 @@ tests:
     asserts:
       - equal:
           path: spec.template.spec.containers[0].image
-          value: ghcr.io/home-operations/tuppr@sha256:abc123
+          value: ghcr.io/north-lab/tuppr@sha256:abc123
 
   - it: should set deployment annotations from values
     set:

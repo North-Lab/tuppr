@@ -622,6 +622,8 @@ func (r *Reconciler) buildJob(ctx context.Context, talosUpgrade *tupprv1alpha1.T
 		pullPolicy = talosUpgrade.Spec.Talosctl.Image.PullPolicy
 	}
 
+	backoffLimit := upgradeJobBackoffLimit(talosUpgrade)
+
 	logger.V(1).Info("Building job specification",
 		"node", nodeName,
 		"talosctlImage", talosctlImage,
@@ -636,11 +638,11 @@ func (r *Reconciler) buildJob(ctx context.Context, talosUpgrade *tupprv1alpha1.T
 			Labels:    labels,
 		},
 		Spec: batchv1.JobSpec{
-			BackoffLimit:            ptr.To(int32(TalosJobBackoffLimit)),
+			BackoffLimit:            ptr.To(backoffLimit),
 			Completions:             ptr.To(int32(1)),
 			TTLSecondsAfterFinished: ptr.To(int32(TalosJobTTLAfterFinished)),
 			Parallelism:             ptr.To(int32(1)),
-			ActiveDeadlineSeconds:   ptr.To(getActiveDeadlineSeconds(timeout)),
+			ActiveDeadlineSeconds:   ptr.To(getActiveDeadlineSeconds(timeout, backoffLimit)),
 			PodReplacementPolicy:    ptr.To(batchv1.Failed),
 			Template: corev1.PodTemplateSpec{
 				ObjectMeta: metav1.ObjectMeta{
@@ -689,8 +691,18 @@ func nodeUpgradeTimeout(talosUpgrade *tupprv1alpha1.TalosUpgrade) time.Duration 
 	return TalosJobDefaultTimeout
 }
 
-func getActiveDeadlineSeconds(timeout time.Duration) int64 {
-	attempts := int64(TalosJobBackoffLimit + 1)
+// upgradeJobBackoffLimit allows no second attempt after pre-batch hooks. The Job
+// would start it on its own, and drain the node again without the hooks having
+// checked that this is still safe.
+func upgradeJobBackoffLimit(talosUpgrade *tupprv1alpha1.TalosUpgrade) int32 {
+	if hasPreBatchHooks(talosUpgrade) {
+		return 0
+	}
+	return TalosJobBackoffLimit
+}
+
+func getActiveDeadlineSeconds(timeout time.Duration, backoffLimit int32) int64 {
+	attempts := int64(backoffLimit) + 1
 	timeoutSeconds := int64(timeout.Seconds())
 	return attempts*timeoutSeconds + TalosJobActiveDeadlineBuffer
 }

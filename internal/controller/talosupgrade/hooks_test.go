@@ -25,6 +25,8 @@ const (
 	testCephAPI   = "ceph.rook.io/v1"
 	testCheckExpr = "status.ok"
 	testV111      = "v1.11.0"
+
+	testResetValue = "now"
 )
 
 func withHooks(pre, post []tupprv1alpha1.HookSpec) func(*tupprv1alpha1.TalosUpgrade) {
@@ -601,7 +603,7 @@ func TestBatchFailure_RunsPostHooksThenFails(t *testing.T) {
 // racing the new run's hooks, nor have it counted as the new run's.
 func TestRunReset_WaitsForHookJobsToStop(t *testing.T) {
 	resetAnnotation := func(tu *tupprv1alpha1.TalosUpgrade) {
-		tu.Annotations = map[string]string{constants.ResetAnnotation: "now"}
+		tu.Annotations = map[string]string{constants.ResetAnnotation: testResetValue}
 	}
 	specChange := func(tu *tupprv1alpha1.TalosUpgrade) {
 		tu.Generation = 2
@@ -749,7 +751,7 @@ func TestRunReset_HoldsForHookJobMissingFromCache(t *testing.T) {
 	reconcileTalos(t, r, "tu")
 
 	current := getTalosUpgrade(t, cl, "tu")
-	current.Annotations = map[string]string{constants.ResetAnnotation: "now"}
+	current.Annotations = map[string]string{constants.ResetAnnotation: testResetValue}
 	if err := cl.Update(context.Background(), current); err != nil {
 		t.Fatalf("update TalosUpgrade: %v", err)
 	}

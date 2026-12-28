@@ -16,7 +16,7 @@ reachable while tuppr reboots control plane nodes one at a time.
 | -------- | ------------ | ------------------------- | ---------------------------------------------------------- |
 | `1cp-0w` | `talos`      | 1 control plane           | tuppr upgrading the node it runs on: no drain, no `--wait` |
 | `1cp-1w` | `talos`      | 1 control plane, 1 worker | a drained workload having somewhere to land                |
-| `3cp-0w` | `talos`      | 3 control planes          | etcd quorum surviving a rolling reboot                     |
+| `3cp-0w` | `talos`      | 3 control planes          | etcd quorum surviving a rolling reboot; `preBatch` hooks   |
 | `1cp-1w` | `kubernetes` | 1 control plane, 1 worker | both kinds of kubelet converging on the new version        |
 
 One upgrade per leg, chosen by `UPGRADE_KIND`. Shape is what makes the Talos legs
@@ -26,6 +26,13 @@ node and runs one job there, with no drain and no reboot, so it earns one leg
 rather than a shape sweep of its own. Nothing runs both, which means no leg covers
 a Kubernetes upgrade layered on a Talos one, and a failure names the controller
 that broke.
+
+The `3cp-0w` leg proves `spec.hooks.preBatch` in two steps. First it applies an
+upgrade whose hook always fails, and checks that the run ends `Failed` with no node
+cordoned at any point, no upgrade Job, and every node still on the old version. Then
+it runs the real upgrade with a hook that fails if its node is already cordoned and
+records each run in a ConfigMap, and checks for exactly one run per node. `test.sh`
+picks this leg by its cluster name, `tuppr-e2e-3cp-0w`.
 
 ```text
 1cp-0w.yaml, 1cp-1w.yaml, 3cp-0w.yaml   one leg per cluster shape
