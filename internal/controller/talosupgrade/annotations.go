@@ -65,6 +65,7 @@ func (r *Reconciler) handleResetAnnotation(ctx context.Context, talosUpgrade *tu
 			statusPreHookIndex:     0,
 			statusPostHookIndex:    0,
 			statusPreHookFailed:    false,
+			statusPreBatchHooks:    nil,
 			statusPrePulledNodes:   []tupprv1alpha1.PrePulledNode{},
 			statusPrePullFailure:   nil,
 			statusCompletionCycles: 0,
