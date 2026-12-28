@@ -471,7 +471,7 @@ spec:
 - With pre-batch hooks, each node's upgrade Job gets one attempt instead of
   three, because a second one would drain the node again without the hooks. A
   failed attempt ends the run as `Failed`, and the node may still be cordoned.
-  Check it before you [retry](/operations/#retry-a-failed-upgrade), which runs
+  Uncordon it before you [retry](/operations/#retry-a-failed-upgrade), which runs
   the checks and hooks again first.
 - While a hook Job is running, the run stays in `PreHook` and its spec can't
   be edited. [Suspend](/operations/#suspend-and-resume) the run to edit it. A
