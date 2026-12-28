@@ -117,8 +117,9 @@ For example, from 0.5.18 to 0.5.20:
 
 Drop it once an upstream release includes #681:
 
-1. Check that the release also clears the hook state on a reset (our fix above).
-   If it doesn't, send that fix upstream first.
+1. Check that the release also clears the hook state on a reset, and never starts a
+   batch on an outdated hook result (our two fixes above).
+   If one is missing, send it upstream first and stay on the fork.
 2. Compare the released `spec.hooks.preBatch` with ours, since review may have
    changed its fields, and update the cluster's `TalosUpgrade` to match.
 3. Point the cluster back at `oci://ghcr.io/home-operations/charts/tuppr` and
